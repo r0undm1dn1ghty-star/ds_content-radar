@@ -33,3 +33,19 @@ python .claude/skills/youtube-research/scripts/find_outliers.py --channels @veri
 ## Совместимость с оригиналом
 
 Схемы данных фетчеров нормализованы под схемы оригинальных `analyze_posts.py`. Проверка: TikTok-анализатор оригинала принял данные нового фетчера и выдал аутлаеров без правок анализатора (потребовалась только защита от строк-чисел, которую API отдаёт сам по себе).
+
+## Живой репрог 04.11.2026 (независимый EVAL, без VPN)
+
+Повторены 2 из 4 платформ + X (ожидаемая чистая ошибка без ключа). Instagram
+не трогали — нужен session-файл своего аккаунта (см. таблицу выше).
+
+| Платформа | Команда | Результат 04.11 |
+|---|---|---|
+| TikTok | `fetch_tiktok.py --usernames nasa --limit 15 --days 45` + `analyze_posts.py` | 15 собрано, 1 аутлаер, топ-ключевые слова посчитаны |
+| YouTube | `find_outliers.py --channels @veritasium --per-channel 25 --min-z 2.0` | 25 собрано (mean views 8 829 833), 1 аутлаер z=2.587 (21M просмотров, «Enigma») |
+| X | `fetch_tweets.py --handles nasa --max-items 3` (без ключа) | чистое `Error: XAPI_TOKEN ... not set`, выход без трейсбека |
+
+Экономика (README-таблица, статически подтверждена 04.11): **~$1.8/мес (~150 ₽)**
+против **~$80/мес (~6 600 ₽)** через Apify — TikTok/YouTube/Instagram идут через
+бесплатные yt-dlp/instaloader, X — через twitterapi.io ($0.15/1000),
+YouTube-аутлаеры — локальный z-score вместо TubeLab ($39/мес).
