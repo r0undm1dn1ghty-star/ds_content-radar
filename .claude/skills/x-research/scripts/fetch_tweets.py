@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """
-Fetch tweets from specified X/Twitter accounts using twitterapi.io (Apify-free backend).
-Requires XAPI_TOKEN environment variable (or in .env file).
-
-Cost: $0.15 per 1,000 tweets returned (15 credits/tweet), $1 free credit on signup.
-Docs: https://twitterapi.io/llms.txt
+Fetch public posts from X/Twitter accounts. Set SORSA_API_KEY in the environment
+or .env to select Sorsa's metered, read-only timeline instead of the legacy
+XAPI_TOKEN backend. Allow up to one request per 20 requested posts per handle.
 """
 
 import os
@@ -53,7 +51,8 @@ def parse_accounts_file(accounts_path: str) -> list[str]:
 def _parse_created_at(value: str) -> datetime | None:
     for fmt in ("%a %b %d %H:%M:%S %z %Y", "%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
         try:
-            return datetime.strptime(value, fmt)
+            parsed = datetime.strptime(value, fmt)
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
         except (ValueError, TypeError):
             continue
     return None
@@ -88,6 +87,60 @@ def fetch_user_tweets(session: requests.Session, handle: str, max_items: int) ->
     return tweets[:max_items]
 
 
+def fetch_sorsa(session: requests.Session, handle: str, max_items: int, key: str) -> list[dict]:
+    """Read the public timeline with a separate key and a bounded page budget."""
+    payload = {"username": handle.lstrip("@"), "type": "posts", "with_replies": True}
+    seen = set()
+    cursors = set()
+    tweets = []
+    for _ in range((max_items + 19) // 20):
+        response = session.post(
+            "https://api.sorsa.io/v3/user-tweets", headers={"ApiKey": key},
+            json=payload.copy(), timeout=30, allow_redirects=False,
+        )
+        response.raise_for_status()
+        if response.status_code != 200:
+            raise ValueError(f"Unexpected Sorsa response (HTTP {response.status_code})")
+        data = response.json()
+        batch = data.get("tweets") if isinstance(data, dict) else None
+        if not isinstance(batch, list):
+            raise ValueError("Invalid Sorsa timeline")
+        for tweet in batch:
+            tweet_id = str(tweet.get("id") or "")
+            if tweet_id.isdigit() and tweet_id not in seen:
+                seen.add(tweet_id)
+                tweets.append(tweet)
+                if len(tweets) >= max_items:
+                    return tweets
+        cursor = data.get("next_cursor")
+        if not batch or not isinstance(cursor, str) or not cursor or cursor in cursors:
+            break
+        cursors.add(cursor)
+        payload["next_cursor"] = cursor
+    return tweets
+
+
+def normalize_sorsa(raw: dict) -> dict:
+    """Keep analyze_posts.py's field names, media URLs and original payload."""
+    user = raw.get("user") or {}
+    item = normalize({
+        "id": str(raw["id"]), "text": raw.get("full_text") or "",
+        "createdAt": raw.get("created_at") or "",
+        "isRetweet": bool(raw.get("retweeted_status")),
+        "isQuote": bool(raw.get("is_quote_status") or raw.get("quoted_status")),
+        "isReply": bool(raw.get("is_reply")),
+        "likeCount": raw.get("likes_count"), "retweetCount": raw.get("retweet_count"),
+        "replyCount": raw.get("reply_count"), "quoteCount": raw.get("quote_count"),
+        "bookmarkCount": raw.get("bookmark_count"), "viewCount": raw.get("view_count"),
+        "author": {"userName": user.get("username") or "i", "name": user.get("display_name") or "",
+                   "followers": user.get("followers_count")},
+        "media": [e.get("link") or e.get("preview") for e in raw.get("entities") or []
+                  if e.get("type") in ("photo", "video", "animated_gif") and (e.get("link") or e.get("preview"))],
+    })
+    item["_raw"] = raw
+    return item
+
+
 def normalize(raw: dict) -> dict:
     """Normalize twitterapi.io tweet to the schema the original analyze_posts.py expects."""
     author = raw.get("author", {}) or {}
@@ -118,29 +171,36 @@ def normalize(raw: dict) -> dict:
 
 def fetch_tweets(handles: list[str], days_back: int = 30, max_items_per_handle: int = 100,
                  output_path: str = None) -> list[dict]:
+    key = os.environ.get('SORSA_API_KEY', '').strip()
     token = os.environ.get('XAPI_TOKEN')
-    if not token:
-        print("Error: XAPI_TOKEN environment variable not set (twitterapi.io)", file=sys.stderr)
+    if not (key or token):
+        print("Error: set SORSA_API_KEY or XAPI_TOKEN", file=sys.stderr)
         sys.exit(1)
 
     session = requests.Session()
-    session.headers.update({"X-API-Key": token, "Accept": "application/json"})
+    if not key:
+        session.headers.update({"X-API-Key": token, "Accept": "application/json"})
 
     cutoff = datetime.now(timezone.utc) - timedelta(days=days_back)
 
-    print(f"Fetching tweets from {len(handles)} accounts via twitterapi.io...")
+    provider = "Sorsa" if key else "twitterapi.io"
+    print(f"Fetching tweets from {len(handles)} accounts via {provider}...")
     print(f"Window: last {days_back} days, max {max_items_per_handle} per handle")
-    print(f"Estimated cost: ~${0.00015 * max_items_per_handle * len(handles):.2f}")
+    if not key:
+        print(f"Estimated cost: ~${0.00015 * max_items_per_handle * len(handles):.2f}")
 
     all_tweets = []
     for handle in handles:
-        raw_tweets = fetch_user_tweets(session, handle, max_items_per_handle)
+        if key:
+            raw_tweets = fetch_sorsa(session, handle, max_items_per_handle, key)
+        else:
+            raw_tweets = fetch_user_tweets(session, handle, max_items_per_handle)
         kept = 0
         for raw in raw_tweets:
-            created = _parse_created_at(raw.get("createdAt", ""))
+            item = normalize_sorsa(raw) if key else normalize(raw)
+            created = _parse_created_at(item["createdAt"])
             if created and created < cutoff:
                 continue
-            item = normalize(raw)
             item["sourceHandle"] = handle
             all_tweets.append(item)
             kept += 1
@@ -158,7 +218,7 @@ def fetch_tweets(handles: list[str], days_back: int = 30, max_items_per_handle: 
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Fetch tweets from X/Twitter accounts (twitterapi.io)')
+    parser = argparse.ArgumentParser(description='Fetch tweets from X/Twitter accounts (SORSA_API_KEY or XAPI_TOKEN)')
     parser.add_argument('--accounts-file', '-a', default='.claude/context/x-accounts.md')
     parser.add_argument('--handles', '-H', nargs='+', help='Specific handles (overrides accounts file)')
     parser.add_argument('--days', '-d', type=int, default=30)
